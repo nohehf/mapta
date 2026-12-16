@@ -1,11 +1,11 @@
 """Environment configuration and setup for the security scanner.
 
 This module handles all environment-based configuration for the agents library,
-including OpenAI/Azure OpenAI client setup and tracing configuration.
+including OpenAI/Azure OpenAI/OrcaRouter client setup and tracing configuration.
 
 Key Features:
-- Automatic Azure OpenAI vs OpenAI detection
-- Automatic tracing disable for Azure to prevent API conflicts
+- Automatic Azure OpenAI vs OrcaRouter vs OpenAI detection
+- Automatic tracing disable for non-OpenAI providers to prevent API conflicts
 - Manual tracing control via OPENAI_AGENTS_TRACING_DISABLED environment variable
 - Centralized system prompt configuration
 
@@ -14,20 +14,46 @@ Environment Variables:
 - AZURE_OPENAI_API_KEY: Azure OpenAI API key
 - AZURE_API_VERSION: Azure OpenAI API version
 - AZURE_OPENAI_DEPLOYMENT: Azure OpenAI deployment name
+- ORCA_API_KEY: OrcaRouter API key (enables OrcaRouter mode)
+- ORCA_MODEL: OrcaRouter model ID (default: "orcarouter/auto")
+- ORCA_API_BASE_URL: OrcaRouter inference base URL override
+  (default: "https://api.orcarouter.ai/v1")
+- ORCA_BASE_URL: Shared self-hosted OrcaRouter origin used when
+  ORCA_API_BASE_URL is not set
 - OPENAI_API_KEY: Regular OpenAI API key
 - OPENAI_AGENTS_TRACING_DISABLED: Manual tracing control (true/false)
 - SANDBOX_FACTORY: Sandbox factory configuration
 - SYSTEM_PROMPT: Main agent system prompt
 - SANDBOX_SYSTEM_PROMPT: Sandbox agent system prompt
 - VALIDATOR_SYSTEM_PROMPT: Validator agent system prompt
+
+Provider selection:
+- Azure OpenAI is used when AZURE_OPENAI_ENDPOINT is set.
+- OrcaRouter is used when ORCA_API_KEY is set (and Azure is not configured).
+- OpenAI is used when OPENAI_API_KEY is set.
+- Run the scanner as usual after setting the provider variables in the
+  environment (or in `.env` for `make run`); for OrcaRouter, select a model
+  with ORCA_MODEL or keep the default "orcarouter/auto".
+
+OrcaRouter notes:
+- For authorized security evaluations, OrcaRouter Cyber models require
+  completed business verification. Blue teams can use the gateway audit trail
+  to see which rules fired during an evaluation.
+- Per-key model/spend limits, guardrails, Agent Firewall tool-call controls,
+  and smart-routing/DSL rules require separate OrcaRouter gateway
+  configuration; this module only configures the API-key inference endpoint.
 """
 
 import os
 from typing import Optional
+from urllib.parse import urlparse
 from openai import AsyncAzureOpenAI, AsyncOpenAI
 from agents.models.openai_provider import OpenAIProvider
 from agents.run import RunConfig
 from prompts import SYSTEM_PROMPT, SANDBOX_SYSTEM_PROMPT, VALIDATOR_SYSTEM_PROMPT
+
+ORCA_DEFAULT_API_BASE_URL = "https://api.orcarouter.ai/v1"
+ORCA_DEFAULT_MODEL = "orcarouter/auto"
 
 
 def _mandatory(env_var_name: str) -> str:
@@ -43,10 +69,41 @@ def _optional(env_var_name: str) -> Optional[str]:
     return os.getenv(env_var_name)
 
 
+def _normalize_orca_base_url(value: str) -> str:
+    """Validate and normalize an OrcaRouter base URL."""
+    url = value.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("OrcaRouter base URL must be an http(s) URL with a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("OrcaRouter base URL must not include credentials")
+    if parsed.scheme == "http" and parsed.hostname not in (
+        "localhost",
+        "127.0.0.1",
+        "::1",
+    ):
+        raise ValueError("OrcaRouter base URL must use HTTPS for non-loopback hosts")
+    return url.rstrip("/")
+
+
+def _get_orca_api_base_url() -> str:
+    """Resolve the OrcaRouter inference base URL from environment variables."""
+    api_base = _optional("ORCA_API_BASE_URL")
+    if api_base:
+        return _normalize_orca_base_url(api_base)
+
+    shared_base = _optional("ORCA_BASE_URL")
+    if shared_base:
+        base = _normalize_orca_base_url(shared_base)
+        return base if base.endswith("/v1") else f"{base}/v1"
+
+    return ORCA_DEFAULT_API_BASE_URL
+
+
 def get_client() -> AsyncOpenAI | AsyncAzureOpenAI:
     """Create and return the appropriate OpenAI client based on environment variables.
 
-    Supports both Azure OpenAI and regular OpenAI configurations.
+    Supports Azure OpenAI, OrcaRouter, and regular OpenAI configurations.
 
     Returns:
         AsyncOpenAI or AsyncAzureOpenAI client configured from environment variables.
@@ -64,13 +121,24 @@ def get_client() -> AsyncOpenAI | AsyncAzureOpenAI:
             azure_deployment=_mandatory("AZURE_OPENAI_DEPLOYMENT"),
         )
 
+    orca_api_key = _optional("ORCA_API_KEY")
+    if orca_api_key:
+        base_url = _get_orca_api_base_url()
+        print(f"Using OrcaRouter API (endpoint: {base_url})")
+        return AsyncOpenAI(
+            api_key=orca_api_key,
+            base_url=base_url,
+        )
+
     if os.getenv("OPENAI_API_KEY"):
         print("Using OpenAI API")
         return AsyncOpenAI(
             api_key=os.getenv("OPENAI_API_KEY"),
         )
 
-    raise ValueError("No OpenAI API key or Azure OpenAI endpoint provided")
+    raise ValueError(
+        "No OpenAI API key, OrcaRouter API key, or Azure OpenAI endpoint provided"
+    )
 
 
 def get_model() -> str:
@@ -78,6 +146,7 @@ def get_model() -> str:
 
     Returns:
         Model name string. For Azure, uses the deployment name.
+        For OrcaRouter, uses ORCA_MODEL or "orcarouter/auto".
         For OpenAI, defaults to "gpt-5".
     """
     azure_model = os.getenv(
@@ -85,6 +154,9 @@ def get_model() -> str:
     )  # WTF WE HAVE TO PUT DEPLOYMENT HERE, NOT MODEL
     if azure_model:
         return azure_model
+
+    if _optional("ORCA_API_KEY"):
+        return _optional("ORCA_MODEL") or ORCA_DEFAULT_MODEL
 
     return "gpt-5"
 
@@ -108,12 +180,15 @@ def setup_agents_config() -> tuple[AsyncOpenAI | AsyncAzureOpenAI, str, RunConfi
 
     if tracing_disabled:
         is_azure = _optional("AZURE_OPENAI_ENDPOINT") is not None
+        is_orca = _optional("ORCA_API_KEY") is not None
         tracing_env = _optional("OPENAI_AGENTS_TRACING_DISABLED")
 
         if tracing_env is not None:
             print("Tracing manually disabled via OPENAI_AGENTS_TRACING_DISABLED")
         elif is_azure:
             print("Azure OpenAI detected - disabling tracing to prevent API conflicts")
+        elif is_orca:
+            print("OrcaRouter detected - disabling tracing to prevent API conflicts")
 
     # Create run config with the custom provider
     run_config = RunConfig(
@@ -162,21 +237,23 @@ def get_validator_system_prompt() -> str:
 def is_tracing_disabled() -> bool:
     """Check if tracing should be disabled based on configuration.
 
-    Tracing is automatically disabled for Azure OpenAI to prevent API conflicts,
-    but can be manually controlled via OPENAI_AGENTS_TRACING_DISABLED environment variable.
+    Tracing is automatically disabled for non-OpenAI providers (Azure OpenAI
+    and OrcaRouter) to prevent API conflicts, but can be manually controlled
+    via OPENAI_AGENTS_TRACING_DISABLED environment variable.
 
     Returns:
         True if tracing should be disabled, False otherwise.
     """
     is_azure = _optional("AZURE_OPENAI_ENDPOINT") is not None
+    is_orca = _optional("ORCA_API_KEY") is not None
 
     # Allow manual override via environment variable
     tracing_env = _optional("OPENAI_AGENTS_TRACING_DISABLED")
     if tracing_env is not None:
         return tracing_env.lower() in ("true", "1", "yes", "on")
 
-    # Auto-disable tracing for Azure to avoid sending to OpenAI API
-    return is_azure
+    # Auto-disable tracing for non-OpenAI providers to avoid sending to OpenAI API
+    return is_azure or is_orca
 
 
 async def test_model_warmup(
